@@ -8,8 +8,8 @@ python-multipart
 
 sqlalchemy
 psycopg2-binary
-python-jose[cryptography]
-passlib[bcrypt]
+PyJWT
+bcrypt
 python-dotenv
 xgboost
 shap

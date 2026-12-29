@@ -1,16 +1,25 @@
 import os
 import io
+import logging
 from pathlib import Path
 
 import joblib
 import pandas as pd
 import shap
 
-from fastapi import FastAPI, UploadFile, File
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from .schemas import StudentInput
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
+
+from .auth import (
+    create_token, get_current_user, get_optional_user,
+    hash_password, verify_password
+)
+from .database import Base, Prediction, User, engine, get_db
+from .schemas import StudentInput, UserCredentials
 from .intervention import generate_intervention_plan
 
 
@@ -29,22 +38,18 @@ app = FastAPI(
 # CORS CONFIGURATION
 # ============================================================
 
-# During local development:
-#     http://localhost:5173
-#
-# On Render:
-#     Set FRONTEND_URL as an environment variable to your
-#     deployed frontend URL.
 
-FRONTEND_URL = os.getenv(
-    "FRONTEND_URL",
-    "http://localhost:5173"
-)
+# One or more frontend addresses, separated by commas
+FRONTEND_URLS = [
+    url.strip().rstrip("/")
+    for url in os.getenv("FRONTEND_URL", "http://localhost:5173").split(",")
+    if url.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        FRONTEND_URL,
+        *FRONTEND_URLS,
         "http://localhost:5173",
         "http://127.0.0.1:5173"
     ],
@@ -58,20 +63,6 @@ app.add_middleware(
 # MODEL LOADING
 # ============================================================
 
-# Get the root directory of the project.
-#
-# File structure:
-#
-# FailSafe/
-# ├── api/
-# │   └── main.py
-# ├── models/
-# │   ├── failsafe_model.pkl
-# │   └── failsafe_threshold.pkl
-#
-# Therefore:
-# main.py -> parent = api/
-# api/    -> parent = FailSafe/
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODEL_DIR = BASE_DIR / "models"
@@ -84,6 +75,104 @@ THRESHOLD_PATH = MODEL_DIR / "failsafe_threshold.pkl"
 model = joblib.load(MODEL_PATH)
 threshold = joblib.load(THRESHOLD_PATH)
 
+preprocessor = model.named_steps["preprocessor"]
+explainer = shap.TreeExplainer(model.named_steps["model"])
+
+
+# ============================================================
+# TOP REASONS (SHAP)
+# ============================================================
+
+def original_feature(column, input_columns):
+    """Map "num__goout" to "goout" and "cat__schoolsup_no" to "schoolsup"."""
+    name = column.split("__", 1)[-1]
+    if name in input_columns:
+        return name
+    matches = [c for c in input_columns if name.startswith(f"{c}_")]
+    return max(matches, key=len) if matches else name
+
+
+def get_top_reasons(df, limit=5):
+    """For each row, list the inputs that raise the predicted risk the most."""
+    processed = preprocessor.transform(df)
+    if hasattr(processed, "toarray"):
+        processed = processed.toarray()
+
+    columns = preprocessor.get_feature_names_out()
+    shap_values = explainer.shap_values(pd.DataFrame(processed, columns=columns))
+    if isinstance(shap_values, list):
+        shap_values = shap_values[1]
+
+    # One-hot columns such as schoolsup_yes and schoolsup_no describe a single
+    # input, so add their SHAP values together before ranking.
+    input_columns = list(preprocessor.feature_names_in_)
+    features = [original_feature(c, input_columns) for c in columns]
+    impact = pd.DataFrame(shap_values, columns=features).T.groupby(level=0).sum().T
+
+    reasons = []
+    for _, row in impact.iterrows():
+        top = row[row > 0].sort_values(ascending=False).head(limit)
+        reasons.append(top.index.tolist() or ["General academic monitoring"])
+    return reasons
+
+
+# Create the PostgreSQL tables if they do not exist yet. If the database is
+# unreachable, still start so that guest predictions work.
+try:
+    Base.metadata.create_all(bind=engine)
+except OperationalError:
+    logging.getLogger("uvicorn.error").exception(
+        "Database unavailable: login, register and history will not work"
+    )
+
+
+@app.post("/register", status_code=201)
+def register(data: UserCredentials, db: Session = Depends(get_db)):
+    db.add(User(
+        username=data.username,
+        password_hash=hash_password(data.password)
+    ))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Username already taken")
+    return {"message": "User registered successfully"}
+
+
+@app.post("/login")
+def login(data: UserCredentials, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username == data.username).first()
+    if user is None or not verify_password(data.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Wrong username or password")
+    return {"access_token": create_token(user.id), "token_type": "bearer"}
+
+
+@app.get("/history")
+def history(
+    limit: int = 50,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    rows = (
+        db.query(Prediction)
+        .filter(Prediction.user_id == user.id)
+        .order_by(Prediction.id.desc())
+        .limit(max(1, min(limit, 200)))
+        .all()
+    )
+    return [
+        {
+            "id": row.id,
+            "student_data": row.student_data,
+            "risk_probability": row.risk_probability,
+            "risk_label": row.risk_label,
+            "top_reasons": row.top_reasons,
+            "intervention_plan": row.intervention_plan,
+            "created_at": row.created_at
+        }
+        for row in rows
+    ]
 
 # ============================================================
 # ROOT ENDPOINT
@@ -113,7 +202,11 @@ def health_check():
 # ============================================================
 
 @app.post("/predict")
-def predict_student_risk(student: StudentInput):
+def predict_student_risk(
+    student: StudentInput,
+    user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db)
+):
 
     student_dict = student.dict()
 
@@ -128,71 +221,10 @@ def predict_student_risk(student: StudentInput):
     prediction = int(risk_probability >= threshold)
 
     # --------------------------------------------------------
-    # Extract preprocessing + XGBoost model from pipeline
-    # --------------------------------------------------------
-
-    preprocessor = model.named_steps["preprocessor"]
-    xgb_model = model.named_steps["model"]
-
-    # --------------------------------------------------------
-    # Transform input using the same preprocessing pipeline
-    # --------------------------------------------------------
-
-    processed_input = preprocessor.transform(input_df)
-
-    # Get feature names directly from the fitted preprocessor.
-    # This is safer than manually reconstructing categorical
-    # and numerical feature names.
-    feature_names = preprocessor.get_feature_names_out()
-
-    # Convert transformed data into a dense array if required.
-    if hasattr(processed_input, "toarray"):
-        processed_input = processed_input.toarray()
-
-    processed_input = pd.DataFrame(
-        processed_input,
-        columns=feature_names
-    )
-
-    # --------------------------------------------------------
     # SHAP explanation
     # --------------------------------------------------------
 
-    explainer = shap.TreeExplainer(xgb_model)
-
-    shap_values = explainer.shap_values(processed_input)
-
-    # SHAP can sometimes return a list depending on the model
-    # configuration. For binary classification, use the
-    # positive-class explanation when necessary.
-    if isinstance(shap_values, list):
-        shap_values = shap_values[1]
-
-    reason_df = pd.DataFrame({
-        "feature": processed_input.columns,
-        "shap_value": shap_values[0],
-        "feature_value": processed_input.iloc[0].values
-    })
-
-    # Only consider features contributing toward increased
-    # failure risk.
-    risk_reasons = reason_df[
-        reason_df["shap_value"] > 0
-    ].copy()
-
-    risk_reasons["abs_shap"] = risk_reasons["shap_value"].abs()
-
-    top_reasons = (
-        risk_reasons
-        .sort_values("abs_shap", ascending=False)
-        ["feature"]
-        .head(5)
-        .tolist()
-    )
-
-    # Fallback if SHAP does not find positive contributors
-    if len(top_reasons) == 0:
-        top_reasons = ["General academic monitoring"]
+    top_reasons = get_top_reasons(input_df)[0]
 
     # --------------------------------------------------------
     # Intervention recommendations
@@ -207,6 +239,16 @@ def predict_student_risk(student: StudentInput):
     # Response
     # --------------------------------------------------------
 
+    if user is not None:
+        db.add(Prediction(
+            user_id=user.id,
+            student_data=student_dict,
+            risk_probability=float(risk_probability),
+            risk_label="At Risk" if prediction == 1 else "Not At Risk",
+            top_reasons=top_reasons,
+            intervention_plan=interventions
+        ))
+        db.commit()
     return {
         "risk_probability": round(float(risk_probability), 3),
         "threshold": float(threshold),
@@ -225,7 +267,11 @@ def predict_student_risk(student: StudentInput):
 # ============================================================
 
 @app.post("/predict-csv")
-def predict_csv(file: UploadFile = File(...)):
+def predict_csv(
+    file: UploadFile = File(...),
+    user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db)
+):
 
     df = pd.read_csv(file.file)
 
@@ -256,60 +302,34 @@ def predict_csv(file: UploadFile = File(...)):
     # Generate reasons + interventions
     # --------------------------------------------------------
 
-    top_reasons_list = []
-    intervention_list = []
+    top_reasons_list = get_top_reasons(df)
 
-    for _, row in df.iterrows():
+    intervention_list = [
+        generate_intervention_plan(student, reasons)
+        for student, reasons in zip(df.to_dict(orient="records"), top_reasons_list)
+    ]
 
-        student_dict = row.to_dict()
+    results["top_reasons"] = [", ".join(reasons) for reasons in top_reasons_list]
 
-        top_reasons = []
-
-        if student_dict.get("failures", 0) > 0:
-            top_reasons.append("Past failures")
-
-        if student_dict.get("absences", 0) > 10:
-            top_reasons.append("High absences")
-
-        if student_dict.get("studytime", 0) <= 2:
-            top_reasons.append("Low study time")
-
-        if student_dict.get("goout", 0) >= 4:
-            top_reasons.append(
-                "High social/outgoing time"
-            )
-
-        if student_dict.get("health", 5) <= 2:
-            top_reasons.append(
-                "Low health score"
-            )
-
-        if len(top_reasons) == 0:
-            top_reasons.append(
-                "General academic monitoring"
-            )
-
-        interventions = generate_intervention_plan(
-            student_dict,
-            top_reasons
-        )
-
-        top_reasons_list.append(
-            ", ".join(top_reasons)
-        )
-
-        intervention_list.append(
-            " | ".join(interventions)
-        )
-
-    results["top_reasons"] = top_reasons_list
-
-    results["intervention_plan"] = intervention_list
+    results["intervention_plan"] = [" | ".join(plan) for plan in intervention_list]
 
     # --------------------------------------------------------
     # Response
     # --------------------------------------------------------
-
+    if user is not None:
+        students = df.to_dict(orient="records")
+        db.add_all([
+            Prediction(
+                user_id=user.id,
+                student_data=students[i],
+                risk_probability=float(probabilities[i]),
+                risk_label="At Risk" if predictions[i] == 1 else "Not At Risk",
+                top_reasons=top_reasons_list[i],
+                intervention_plan=intervention_list[i]
+            )
+            for i in range(len(students))
+        ])
+        db.commit()
     return {
         "total_students": len(results),
 
@@ -365,55 +385,22 @@ def predict_csv_download(
     # Generate reasons + interventions
     # --------------------------------------------------------
 
-    top_reasons_list = []
-    intervention_list = []
+    top_reasons_list = get_top_reasons(df)
 
-    for _, row in df.iterrows():
+    intervention_list = [
+        generate_intervention_plan(student, reasons)
+        for student, reasons in zip(df.to_dict(orient="records"), top_reasons_list)
+    ]
 
-        student_dict = row.to_dict()
-
-        top_reasons = []
-
-        if student_dict.get("failures", 0) > 0:
-            top_reasons.append("Past failures")
-
-        if student_dict.get("absences", 0) > 10:
-            top_reasons.append("High absences")
-
-        if student_dict.get("studytime", 0) <= 2:
-            top_reasons.append("Low study time")
-
-        if student_dict.get("goout", 0) >= 4:
-            top_reasons.append(
-                "High social/outgoing time"
-            )
-
-        if student_dict.get("health", 5) <= 2:
-            top_reasons.append(
-                "Low health score"
-            )
-
-        if len(top_reasons) == 0:
-            top_reasons.append(
-                "General academic monitoring"
-            )
-
-        interventions = generate_intervention_plan(
-            student_dict,
-            top_reasons
+    results["top_reasons"] = [
+        ", ".join(
+            f"{name}={student[name]}" if name in student else name
+            for name in reasons
         )
+        for student, reasons in zip(df.to_dict(orient="records"), top_reasons_list)
+    ]
 
-        top_reasons_list.append(
-            ", ".join(top_reasons)
-        )
-
-        intervention_list.append(
-            " | ".join(interventions)
-        )
-
-    results["top_reasons"] = top_reasons_list
-
-    results["intervention_plan"] = intervention_list
+    results["intervention_plan"] = [" | ".join(plan) for plan in intervention_list]
 
     # --------------------------------------------------------
     # Convert dataframe to CSV
