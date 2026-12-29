@@ -14,7 +14,9 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
-// The six fields shown in the single-student form.
+const YES_NO = [["yes", "Yes"], ["no", "No"]];
+
+// The six required fields shown in the single-student form.
 const FORM_FIELDS = [
   { name: "age", label: "Age", hint: "15 to 22 years", min: 15, max: 22 },
   {
@@ -40,15 +42,13 @@ const FORM_FIELDS = [
     max: 5,
   },
   {
-    name: "health",
-    label: "Current health",
-    hint: "1 = very bad, 5 = very good",
-    min: 1,
-    max: 5,
+    name: "schoolsup",
+    label: "Extra school support",
+    hint: "Does the student get extra educational support?",
+    options: YES_NO,
   },
 ];
 
-const YES_NO = [["yes", "Yes"], ["no", "No"]];
 const EDUCATION = [
   [0, "None"],
   [1, "Primary (up to 4th grade)"],
@@ -95,7 +95,6 @@ const DETAIL_OPTIONS = {
     [3, "30 min to 1 hour"],
     [4, "Over 1 hour"],
   ],
-  schoolsup: YES_NO,
   famsup: YES_NO,
   paid: YES_NO,
   activities: YES_NO,
@@ -113,6 +112,24 @@ const DETAIL_OPTIONS = {
   freetime: LOW_TO_HIGH,
   Dalc: LOW_TO_HIGH,
   Walc: LOW_TO_HIGH,
+  health: [
+    [1, "1 - Very bad"],
+    [2, "2 - Bad"],
+    [3, "3 - Average"],
+    [4, "4 - Good"],
+    [5, "5 - Very good"],
+  ],
+};
+
+const SELECT_STYLE = {
+  width: "100%",
+  boxSizing: "border-box",
+  padding: 12,
+  border: "1px solid #cbd5e1",
+  borderRadius: 10,
+  background: "white",
+  color: "#0f172a",
+  font: "inherit",
 };
 
 const DETAIL_FIELDS = Object.keys(DETAIL_OPTIONS);
@@ -136,7 +153,6 @@ const ASSUMED_VALUES = {
   reason: "course",
   guardian: "mother",
   traveltime: 1,
-  schoolsup: "no",
   famsup: "yes",
   paid: "no",
   activities: "yes",
@@ -148,6 +164,7 @@ const ASSUMED_VALUES = {
   freetime: 3,
   Dalc: 1,
   Walc: 2,
+  health: 4,
 };
 
 const FEATURE_LABELS = {
@@ -184,7 +201,9 @@ const FEATURE_LABELS = {
 };
 
 const optionText = (feature, value) => {
-  const option = DETAIL_OPTIONS[feature]?.find(([v]) => String(v) === String(value));
+  const options =
+    DETAIL_OPTIONS[feature] || FORM_FIELDS.find((f) => f.name === feature)?.options;
+  const option = options?.find(([v]) => String(v) === String(value));
   return option ? option[1] : String(value).replace(/_/g, " ");
 };
 
@@ -363,8 +382,8 @@ function App() {
     e.preventDefault();
 
     const student = { ...ASSUMED_VALUES };
-    FORM_FIELDS.forEach(({ name }) => {
-      student[name] = Number(studentForm[name]);
+    FORM_FIELDS.forEach(({ name, options }) => {
+      student[name] = options ? studentForm[name] : Number(studentForm[name]);
     });
     const assumed = DETAIL_FIELDS.filter((name) => studentForm[name] === "");
     DETAIL_FIELDS.forEach((name) => {
@@ -509,7 +528,7 @@ function App() {
 
         <form onSubmit={predictSingleStudent}>
           <div className="form-grid">
-            {FORM_FIELDS.map(({ name, label, hint, min, max }) => (
+            {FORM_FIELDS.map(({ name, label, hint, min, max, options }) => (
               <div key={name}>
                 <label
                   htmlFor={name}
@@ -517,19 +536,40 @@ function App() {
                 >
                   {label}
                 </label>
-                <input
-                  id={name}
-                  name={name}
-                  type="number"
-                  min={min}
-                  max={max}
-                  required
-                  value={studentForm[name]}
-                  onChange={handleFormChange}
-                  placeholder={`${min} to ${max}`}
-                  aria-describedby={`${name}-hint`}
-                  style={{ width: "100%", boxSizing: "border-box" }}
-                />
+                {options ? (
+                  <select
+                    id={name}
+                    name={name}
+                    required
+                    value={studentForm[name]}
+                    onChange={handleFormChange}
+                    aria-describedby={`${name}-hint`}
+                    style={SELECT_STYLE}
+                  >
+                    <option value="" disabled>
+                      Select Yes or No
+                    </option>
+                    {options.map(([value, text]) => (
+                      <option key={value} value={value}>
+                        {text}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id={name}
+                    name={name}
+                    type="number"
+                    min={min}
+                    max={max}
+                    required
+                    value={studentForm[name]}
+                    onChange={handleFormChange}
+                    placeholder={`${min} to ${max}`}
+                    aria-describedby={`${name}-hint`}
+                    style={{ width: "100%", boxSizing: "border-box" }}
+                  />
+                )}
                 <small
                   id={`${name}-hint`}
                   style={{ display: "block", marginTop: 4, color: "#64748b" }}
@@ -562,16 +602,7 @@ function App() {
                     name={name}
                     value={studentForm[name]}
                     onChange={handleFormChange}
-                    style={{
-                      width: "100%",
-                      boxSizing: "border-box",
-                      padding: 12,
-                      border: "1px solid #cbd5e1",
-                      borderRadius: 10,
-                      background: "white",
-                      color: "#0f172a",
-                      font: "inherit",
-                    }}
+                    style={SELECT_STYLE}
                   >
                     <option value="">
                       Not specified (assumes {optionText(name, ASSUMED_VALUES[name])})
