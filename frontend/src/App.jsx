@@ -122,31 +122,32 @@ const EMPTY_FORM = Object.fromEntries(
 );
 
 // The model needs all 24, so these are sent for any left as "Not specified".
+// They are the typical (median or most common) values in the UCI student data.
 const ASSUMED_VALUES = {
   school: "GP",
   sex: "F",
   address: "U",
   famsize: "GT3",
   Pstatus: "T",
-  Medu: 2,
+  Medu: 3,
   Fedu: 2,
-  Mjob: "at_home",
+  Mjob: "other",
   Fjob: "other",
   reason: "course",
   guardian: "mother",
-  traveltime: 2,
-  schoolsup: "yes",
+  traveltime: 1,
+  schoolsup: "no",
   famsup: "yes",
   paid: "no",
-  activities: "no",
+  activities: "yes",
   nursery: "yes",
   higher: "yes",
   internet: "yes",
   romantic: "no",
-  famrel: 3,
-  freetime: 4,
-  Dalc: 2,
-  Walc: 3,
+  famrel: 4,
+  freetime: 3,
+  Dalc: 1,
+  Walc: 2,
 };
 
 const FEATURE_LABELS = {
