@@ -48,9 +48,80 @@ const FORM_FIELDS = [
   },
 ];
 
-const EMPTY_FORM = Object.fromEntries(FORM_FIELDS.map((f) => [f.name, ""]));
+const YES_NO = [["yes", "Yes"], ["no", "No"]];
+const EDUCATION = [
+  [0, "None"],
+  [1, "Primary (up to 4th grade)"],
+  [2, "5th to 9th grade"],
+  [3, "Secondary"],
+  [4, "Higher education"],
+];
+const JOBS = [
+  ["teacher", "Teacher"],
+  ["health", "Health care"],
+  ["services", "Civil services"],
+  ["at_home", "At home"],
+  ["other", "Other"],
+];
+const LOW_TO_HIGH = [
+  [1, "1 - Very low"],
+  [2, "2 - Low"],
+  [3, "3 - Medium"],
+  [4, "4 - High"],
+  [5, "5 - Very high"],
+];
 
-// The model needs these too, but the form does not ask for them.
+// The other 24 model inputs, as [value sent to the API, text shown].
+const DETAIL_OPTIONS = {
+  school: [["GP", "Gabriel Pereira (GP)"], ["MS", "Mousinho da Silveira (MS)"]],
+  sex: [["F", "Female"], ["M", "Male"]],
+  address: [["U", "Urban"], ["R", "Rural"]],
+  famsize: [["LE3", "3 or fewer"], ["GT3", "More than 3"]],
+  Pstatus: [["T", "Living together"], ["A", "Living apart"]],
+  Medu: EDUCATION,
+  Fedu: EDUCATION,
+  Mjob: JOBS,
+  Fjob: JOBS,
+  reason: [
+    ["home", "Close to home"],
+    ["reputation", "School reputation"],
+    ["course", "Course preference"],
+    ["other", "Other"],
+  ],
+  guardian: [["mother", "Mother"], ["father", "Father"], ["other", "Other"]],
+  traveltime: [
+    [1, "Under 15 min"],
+    [2, "15 to 30 min"],
+    [3, "30 min to 1 hour"],
+    [4, "Over 1 hour"],
+  ],
+  schoolsup: YES_NO,
+  famsup: YES_NO,
+  paid: YES_NO,
+  activities: YES_NO,
+  nursery: YES_NO,
+  higher: YES_NO,
+  internet: YES_NO,
+  romantic: YES_NO,
+  famrel: [
+    [1, "1 - Very bad"],
+    [2, "2 - Bad"],
+    [3, "3 - Average"],
+    [4, "4 - Good"],
+    [5, "5 - Excellent"],
+  ],
+  freetime: LOW_TO_HIGH,
+  Dalc: LOW_TO_HIGH,
+  Walc: LOW_TO_HIGH,
+};
+
+const DETAIL_FIELDS = Object.keys(DETAIL_OPTIONS);
+
+const EMPTY_FORM = Object.fromEntries(
+  [...FORM_FIELDS.map((f) => f.name), ...DETAIL_FIELDS].map((name) => [name, ""])
+);
+
+// The model needs all 24, so these are sent for any left as "Not specified".
 const ASSUMED_VALUES = {
   school: "GP",
   sex: "F",
@@ -82,7 +153,7 @@ const FEATURE_LABELS = {
   school: "School",
   sex: "Sex",
   age: "Age",
-  address: "Home area (U = urban, R = rural)",
+  address: "Home area",
   famsize: "Family size",
   Pstatus: "Parents' living status",
   Medu: "Mother's education",
@@ -111,6 +182,11 @@ const FEATURE_LABELS = {
   absences: "Absences",
 };
 
+const optionText = (feature, value) => {
+  const option = DETAIL_OPTIONS[feature]?.find(([v]) => String(v) === String(value));
+  return option ? option[1] : String(value).replace(/_/g, " ");
+};
+
 const toList = (value, separator) =>
   (Array.isArray(value) ? value : String(value ?? "").split(separator))
     .map((item) => String(item).trim())
@@ -126,14 +202,14 @@ const featureOf = (rawName) => {
 
 // Shows the student's own value, not the model's column name: the column
 // "schoolsup_no" can be a top reason even when the student has schoolsup = yes.
-const formatReasons = (rawReasons, student = {}, assumed = {}) => {
+const formatReasons = (rawReasons, student = {}, assumed = []) => {
   const features = new Set(toList(rawReasons, /[,|]/).map(featureOf));
   return [...features].map((feature) => {
     const label = FEATURE_LABELS[feature] || feature.replace(/_/g, " ");
     const value = student[feature];
     if (value === undefined || value === null || value === "") return label;
-    const text = String(value).replace(/_/g, " ");
-    return `${label}: ${text}${feature in assumed ? " (assumed)" : ""}`;
+    const suffix = assumed.includes(feature) ? " (assumed)" : "";
+    return `${label}: ${optionText(feature, value)}${suffix}`;
   });
 };
 
@@ -289,12 +365,18 @@ function App() {
     FORM_FIELDS.forEach(({ name }) => {
       student[name] = Number(studentForm[name]);
     });
+    const assumed = DETAIL_FIELDS.filter((name) => studentForm[name] === "");
+    DETAIL_FIELDS.forEach((name) => {
+      if (studentForm[name] === "") return;
+      const isNumber = typeof ASSUMED_VALUES[name] === "number";
+      student[name] = isNumber ? Number(studentForm[name]) : studentForm[name];
+    });
 
     try {
       const response = await axios.post(`${API_BASE}/predict`, student, {
         headers: authHeaders,
       });
-      setSinglePrediction({ ...response.data, student });
+      setSinglePrediction({ ...response.data, student, assumed });
     } catch (error) {
       showError(error, "Error while predicting single student. Check FastAPI server.");
     }
@@ -457,6 +539,53 @@ function App() {
             ))}
           </div>
 
+          <details style={{ margin: "16px 0" }}>
+            <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+              More details (optional)
+            </summary>
+            <p>
+              Fill in what you know for a more accurate prediction. Anything left as
+              "Not specified" uses the assumed value shown.
+            </p>
+            <div className="form-grid">
+              {DETAIL_FIELDS.map((name) => (
+                <div key={name}>
+                  <label
+                    htmlFor={name}
+                    style={{ display: "block", marginBottom: 6, fontWeight: 600 }}
+                  >
+                    {FEATURE_LABELS[name]}
+                  </label>
+                  <select
+                    id={name}
+                    name={name}
+                    value={studentForm[name]}
+                    onChange={handleFormChange}
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      padding: 12,
+                      border: "1px solid #cbd5e1",
+                      borderRadius: 10,
+                      background: "white",
+                      color: "#0f172a",
+                      font: "inherit",
+                    }}
+                  >
+                    <option value="">
+                      Not specified (assumes {optionText(name, ASSUMED_VALUES[name])})
+                    </option>
+                    {DETAIL_OPTIONS[name].map(([value, text]) => (
+                      <option key={value} value={value}>
+                        {text}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          </details>
+
           <button type="submit">Predict Single Student</button>
         </form>
 
@@ -488,7 +617,7 @@ function App() {
                 items={formatReasons(
                   singlePrediction.top_reasons,
                   singlePrediction.student,
-                  ASSUMED_VALUES
+                  singlePrediction.assumed
                 )}
               />
             </div>
