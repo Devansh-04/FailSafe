@@ -643,16 +643,18 @@ function App() {
               </span>
             </p>
 
-            <div>
-              <strong>Top Reasons:</strong>
-              <BulletList
-                items={formatReasons(
-                  singlePrediction.top_reasons,
-                  singlePrediction.student,
-                  singlePrediction.assumed
-                )}
-              />
-            </div>
+            {singlePrediction.prediction === "At Risk" && (
+              <div>
+                <strong>Top Reasons:</strong>
+                <BulletList
+                  items={formatReasons(
+                    singlePrediction.top_reasons,
+                    singlePrediction.student,
+                    singlePrediction.assumed
+                  )}
+                />
+              </div>
+            )}
 
             <div>
               <strong>Intervention Plan:</strong>
@@ -803,7 +805,9 @@ function App() {
                         </span>
                       </td>
                       <td>
-                        <BulletList items={formatReasons(student.top_reasons, student)} />
+                        {student.risk_label === "At Risk" && (
+                          <BulletList items={formatReasons(student.top_reasons, student)} />
+                        )}
                       </td>
                       <td>
                         <BulletList items={formatPlan(student.intervention_plan)} />
